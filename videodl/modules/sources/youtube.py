@@ -7,12 +7,13 @@ WeChat Official Account (微信公众号):
     Charles的皮卡丘
 '''
 import os
+import re
 import requests
 from contextlib import suppress
 from .base import BaseVideoClient
-from ..utils.youtubeutils import YouTube
+from ..utils.youtubeutils import YouTube, extractinitialdata, parseforobject
 from urllib.parse import parse_qs, urlparse
-from ..utils import legalizestring, useparseheaderscookies, yieldtimerelatedtitle, safeextractfromdict, resp2json, floatornone, VideoInfo
+from ..utils import legalizestring, useparseheaderscookies, yieldtimerelatedtitle, safeextractfromdict, resp2json, floatornone, VideoInfo, searchdictbykey
 
 
 '''YouTubeVideoClient'''
@@ -23,7 +24,78 @@ class YouTubeVideoClient(BaseVideoClient):
         self.default_parse_headers = {"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"}
         self.default_download_headers = {"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"}
         self.default_headers = self.default_parse_headers
+        self.playlist_items: dict[str, tuple[str, int | None]] = {}
         self._initsession()
+
+    @staticmethod
+    def playlist_id(url: str) -> str | None:
+        parsed = urlparse(url)
+        if not BaseVideoClient.belongto(url, {'youtube.com', 'youtu.be'}):
+            return None
+        if parsed.path.rstrip('/') not in {'/watch', '/playlist'} and parsed.hostname != 'youtu.be':
+            return None
+        playlist_id = parse_qs(parsed.query).get('list', [''])[0]
+        return playlist_id if re.fullmatch(r'[a-zA-Z0-9_-]+', playlist_id) else None
+
+    @useparseheaderscookies
+    def parse_playlist(self, playlist_id: str, request_overrides: dict = None) -> tuple[str, list[str]]:
+        """Read the playlist page, excluding recommendations from the watch page."""
+        options = {'timeout': 20, **(request_overrides or {})}
+        response = self.get(f'https://www.youtube.com/playlist?list={playlist_id}', **options)
+        data = extractinitialdata(response.text) if response is not None else None
+        if not data or not data.get('contents'):
+            raise ValueError(f'Cannot read YouTube playlist {playlist_id}.')
+        title = safeextractfromdict(data, ['metadata', 'playlistMetadataRenderer', 'title'])
+        title = legalizestring(title, max_len=180, replace_null_string=playlist_id) or playlist_id
+        page = data['contents']
+        context = None
+        self.playlist_items.clear()
+        seen_tokens = set()
+        while True:
+            for item in searchdictbykey(page, ['playlistVideoRenderer', 'lockupViewModel']):
+                video_id = item.get('videoId')
+                if item.get('contentType') == 'LOCKUP_CONTENT_TYPE_VIDEO':
+                    video_id = item.get('contentId')
+                if video_id and re.fullmatch(r'[a-zA-Z0-9_-]{11}', video_id):
+                    url = f'https://www.youtube.com/watch?v={video_id}'
+                    self.playlist_items[url] = self._playlist_item(item)
+            continuations = searchdictbykey(page, 'continuationItemRenderer')
+            if not continuations:
+                break
+            token = safeextractfromdict(continuations[-1], ['continuationEndpoint', 'continuationCommand', 'token'])
+            if not token or token in seen_tokens:
+                raise ValueError(f'Cannot continue YouTube playlist {playlist_id}.')
+            seen_tokens.add(token)
+            if context is None:
+                try:
+                    context = parseforobject(response.text, r'ytcfg\.set\(\s*')['INNERTUBE_CONTEXT']
+                except Exception as error:
+                    raise ValueError(f'Missing page information for YouTube playlist {playlist_id}.') from error
+            result = self.post('https://www.youtube.com/youtubei/v1/browse',
+                               json={'context': context, 'continuation': token}, **options)
+            continuation = resp2json(result)
+            page = searchdictbykey(continuation, ['continuationItems', 'playlistVideoListContinuation'])
+            if not page:
+                raise ValueError(f'Cannot read the next page of YouTube playlist {playlist_id}.')
+        if not self.playlist_items:
+            raise ValueError(f'No videos found in YouTube playlist {playlist_id}.')
+        return title, list(self.playlist_items)
+
+    @staticmethod
+    def _playlist_item(item: dict) -> tuple[str, int | None]:
+        title = safeextractfromdict(item, ['metadata', 'lockupMetadataViewModel', 'title', 'content'])
+        if not title:
+            text = item.get('title', {})
+            title = text.get('simpleText') or ''.join(run.get('text', '') for run in text.get('runs', []))
+        length = safeextractfromdict(item, ['lengthText', 'simpleText'], '')
+        if not length:
+            badges = searchdictbykey(item.get('contentImage', {}), 'thumbnailBadgeViewModel')
+            length = next((badge.get('text', '') for badge in badges if ':' in badge.get('text', '')), '')
+        seconds = None
+        if re.fullmatch(r'\d+(?::\d{1,2}){1,2}', length):
+            seconds = sum(int(value) * 60**i for i, value in enumerate(reversed(length.split(':'))))
+        return title, seconds
+
     '''_parsefromurlwithytdown'''
     def _parsefromurlwithytdown(self, url: str, request_overrides: dict = None) -> list[VideoInfo]:
         # prepare

@@ -23,6 +23,7 @@ from fake_useragent import UserAgent
 from platformdirs import user_log_dir
 from m3u8.model import InitializationSection
 from ..utils.youtubeutils import Stream as YouTubeStreamObj
+from ..utils.resume import download_track
 from pathvalidate import sanitize_filepath, sanitize_filename
 from ..utils.domains import obtainhostname, hostmatchessuffix
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -64,6 +65,7 @@ class BaseVideoClient():
         self.logger_handle = logger_handle if logger_handle else LoggerHandle()
         # http requests attributes
         self.max_retries = max(max_retries, 1)
+        self.rate_limited = False
         self.maintain_session = maintain_session
         # --proxies
         self.auto_set_proxies = auto_set_proxies
@@ -307,20 +309,34 @@ class BaseVideoClient():
         audio_download_url = video_info.pop('audio_download_url'); audio_save_path = video_info.pop('audio_save_path'); audio_ext = video_info.pop('audio_ext'); guess_audio_ext_result = video_info.pop('guess_audio_ext_result')
         downloaded_video_infos: list[VideoInfo] = self._download(video_info=video_info, video_info_index=video_info_index, downloaded_video_infos=downloaded_video_infos, request_overrides=request_overrides, progress=progress)
         downloaded_video_info = [dvi for dvi in downloaded_video_infos if (dvi.identifier == video_info.identifier)]
+        if not downloaded_video_info:
+            return downloaded_video_infos
         # download audio
         audio_info = VideoInfo(
             source=video_info.source, download_url=audio_download_url, save_path=audio_save_path, ext=audio_ext, identifier=f'audio-{video_info.identifier}', guess_video_ext_result=guess_audio_ext_result,
             default_download_headers=video_info.default_audio_download_headers, default_download_cookies=video_info.default_audio_download_cookies
         )
+        if video_info.get('resume_dir'):
+            audio_info.update(resume_dir=video_info.resume_dir, resume_track='audio')
         downloaded_audio_infos = self._download(video_info=audio_info, video_info_index=video_info_index, downloaded_video_infos=[], request_overrides=request_overrides, progress=progress)
+        if not downloaded_audio_infos:
+            downloaded_video_infos.remove(downloaded_video_info[0])
+            return downloaded_video_infos
         # merge video and audio
         audio_save_path, audio_ext, video_save_path, ext = downloaded_audio_infos[0].save_path, downloaded_audio_infos[0].ext, downloaded_video_info[0].save_path, downloaded_video_info[0].ext
         file_path_for_merge_video_audio = generateuniquetmppath(dir=os.path.join(self.work_dir, self.source), ext=ext)
-        for merge_factory in (MergeVideoAudioAudioTranscodeFFmpegCommand, MergeVideoAudioFullTranscodeFFmpegCommand, MergeVideoAudioCopyFFmpegCommand):
+        factories = (MergeVideoAudioAudioTranscodeFFmpegCommand, MergeVideoAudioFullTranscodeFFmpegCommand, MergeVideoAudioCopyFFmpegCommand)
+        if video_info.get('resume_dir'):
+            factories = (MergeVideoAudioCopyFFmpegCommand, MergeVideoAudioAudioTranscodeFFmpegCommand, MergeVideoAudioFullTranscodeFFmpegCommand)
+        for merge_factory in factories:
             cmd = merge_factory().build(video_file_path=video_save_path, audio_file_path=audio_save_path, output_file_path=file_path_for_merge_video_audio, mods=video_info.ffmpeg_settings)
             try: subprocess.run(cmd, check=True, capture_output=(True if self.disable_print else False), text=True, encoding='utf-8', errors='ignore')
             except subprocess.CalledProcessError as err: self.logger_handle.error(f'{self.source}._downloadwithnaiveallinone >>> {video_info.download_url} (Error: {err})', disable_print=self.disable_print); continue
             if MergeVideoAudioCopyFFmpegCommand.hasaudiostream(file_path_for_merge_video_audio) or (not shutil.which('ffprobe')): break
+        else:
+            safeunlinkpathobj(Path(file_path_for_merge_video_audio))
+            downloaded_video_infos.remove(downloaded_video_info[0])
+            return downloaded_video_infos
         shutil.move(file_path_for_merge_video_audio, video_save_path); os.path.exists(audio_save_path) and os.remove(audio_save_path)
         # return
         downloaded_video_info[0].audio_download_url, downloaded_video_info[0].audio_save_path = audio_download_url, audio_save_path
@@ -364,6 +380,13 @@ class BaseVideoClient():
         if not request_overrides.get('proxies'): request_overrides['proxies'] = self._autosetproxies()
         request_overrides['headers'] = copy.deepcopy(video_info.default_download_headers or request_overrides.get('headers') or self.default_headers or {})
         request_overrides['cookies'] = copy.deepcopy(video_info.default_download_cookies or request_overrides.get('cookies') or self.default_cookies or {})
+        if video_info.get('resume_dir') and str(video_info.download_url).startswith(('http://', 'https://')):
+            if self.enable_curl_cffi and 'impersonate' not in request_overrides:
+                request_overrides['impersonate'] = random.choice(self.cc_impersonates)
+            download_track(self.session, video_info.download_url, Path(video_info.save_path), Path(video_info.resume_dir),
+                           video_info.get('resume_track', 'video'), request_overrides, progress, video_info.chunk_size)
+            downloaded_video_infos.append(video_info)
+            return downloaded_video_infos
         try:
             try: (resp := self.get(video_info.download_url, stream=True, **request_overrides)).raise_for_status()
             except Exception: (resp := self.get(video_info.download_url, stream=True, verify=False, **request_overrides)).raise_for_status()
@@ -422,7 +445,12 @@ class BaseVideoClient():
             if not self.maintain_session: self._initsession(); self.random_update_ua and self.session.headers.update({'User-Agent': UserAgent().random})
             proxies, resp = kwargs.pop('proxies', None) or self._autosetproxies(), None
             try: (resp := self.session.get(url, proxies=proxies, **kwargs)).raise_for_status()
-            except Exception as err: self.logger_handle.error(f'{self.source}.get >>> {url} (Error: {err}; status={getattr(locals().get("resp"), "status_code", None)})', disable_print=self.disable_print); continue
+            except Exception as err:
+                self.logger_handle.error(f'{self.source}.get >>> {url} (Error: {err}; status={getattr(resp, "status_code", None)})', disable_print=self.disable_print)
+                if getattr(resp, 'status_code', None) == 429:
+                    self.rate_limited = True
+                    return resp
+                continue
             return resp
         return resp
     '''post'''
@@ -433,7 +461,12 @@ class BaseVideoClient():
             if not self.maintain_session: self._initsession(); self.random_update_ua and self.session.headers.update({'User-Agent': UserAgent().random})
             proxies, resp = kwargs.pop('proxies', None) or self._autosetproxies(), None
             try: (resp := self.session.post(url, proxies=proxies, **kwargs)).raise_for_status()
-            except Exception as err: self.logger_handle.error(f'{self.source}.post >>> {url} (Error: {err}; status={getattr(locals().get("resp"), "status_code", None)})', disable_print=self.disable_print); continue
+            except Exception as err:
+                self.logger_handle.error(f'{self.source}.post >>> {url} (Error: {err}; status={getattr(resp, "status_code", None)})', disable_print=self.disable_print)
+                if getattr(resp, 'status_code', None) == 429:
+                    self.rate_limited = True
+                    return resp
+                continue
             return resp
         return resp
     '''_savetopkl'''

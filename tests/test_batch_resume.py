@@ -1,0 +1,155 @@
+"""Exercise batch retries against a local server that can interrupt a response."""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from click.testing import CliRunner
+
+from videodl import videodl
+
+
+class MediaHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        requested = self.headers.get('Range')
+        self.server.requests.append((self.path, requested))
+        data = self.server.media[self.path.split('?')[0]]
+        offset = int(requested[6:-1]) if requested and not self.server.ignore_range else 0
+        self.send_response(206 if offset else 200)
+        if offset:
+            start = offset + 1 if self.server.bad_range else offset
+            self.send_header('Content-Range', f'bytes {start}-{len(data)-1}/{len(data)}')
+        self.send_header('Content-Length', str(len(data) - offset))
+        self.end_headers()
+        if self.path == self.server.interrupt and self.server.failures:
+            self.server.failures -= 1
+            self.wfile.write(data[offset:offset + 65536])
+        else:
+            self.wfile.write(data[offset:])
+
+    def do_POST(self):
+        self.server.requests.append((self.path, None))
+        self.send_error(429)
+
+
+@unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'Requires FFmpeg and ffprobe')
+class BatchResumeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.media = {}
+        for name, source in [('video.mp4', 'testsrc2=size=320x180:rate=15'), ('audio.m4a', 'anoisesrc')]:
+            file = Path(cls.temp.name) / name
+            codec = ['-c:a', 'alac'] if name.endswith('m4a') else []
+            subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', source, '-t', '4', *codec, str(file)], check=True)
+            cls.media['/' + name] = file.read_bytes()
+
+    def setUp(self):
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), MediaHandler)
+        self.addCleanup(self.server.server_close)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+        self.server.media = self.media
+        self.server.requests = []
+        self.server.ignore_range = False
+        self.server.bad_range = False
+        self.server.interrupt = '/video.mp4'
+        self.server.failures = 0
+        self.url = f'http://127.0.0.1:{self.server.server_port}/video.mp4'
+        self.runner = CliRunner()
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(work.name)
+        delay = patch('videodl.videodl.time.sleep')
+        delay.start()
+        self.addCleanup(delay.stop)
+
+    def test_restarts_when_server_ignores_range(self):
+        self.server.failures = 1
+        self.server.ignore_range = True
+        result = self.runner.invoke(videodl.VideoClientCMD, ['-i', json.dumps([self.url])])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.server.requests, [('/video.mp4', None), ('/video.mp4', 'bytes=65536-')])
+        file = next(Path('videodl_outputs/batch').glob('*.mp4'))
+        self.assertEqual(file.read_bytes(), self.media['/video.mp4'])
+
+    def test_rejects_wrong_range_before_appending(self):
+        self.server.failures = 1
+        self.server.bad_range = True
+        result = self.runner.invoke(videodl.VideoClientCMD, ['-i', json.dumps([self.url])])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.server.requests, [
+            ('/video.mp4', None), ('/video.mp4', 'bytes=65536-'), ('/video.mp4', None),
+        ])
+        file = next(Path('videodl_outputs/batch').glob('*.mp4'))
+        self.assertEqual(file.read_bytes(), self.media['/video.mp4'])
+
+    def test_rate_limited_parser_is_skipped_for_the_rest_of_the_batch(self):
+        class LimitedParser(videodl.BaseVideoClient):
+            source = 'LimitedParser'
+
+            def parsefromurl(self, url, request_overrides=None):
+                self.post(url)
+                return []
+
+        urls = [self.url.replace('video.mp4', name) for name in ['one', 'two']]
+        with patch.dict(videodl.CommonVideoClientBuilder.REGISTERED_MODULES, {'LimitedParser': LimitedParser}), \
+                patch.object(videodl.WebMediaGrabber, 'isprobablydirectmedia', return_value=(False, None)), \
+                patch.object(videodl.WebMediaGrabber, 'parsefromurl', return_value=[]):
+            result = self.runner.invoke(videodl.VideoClientCMD, ['-i', json.dumps(urls), '-a', 'LimitedParser'])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn('2 failed', result.output)
+        self.assertEqual(self.server.requests, [('/one', None)])
+
+    def test_resume_audio_on_next_invocation(self):
+        self.server.interrupt = '/audio.m4a'
+        self.server.failures = 3
+
+        def split_tracks(client, url, request_overrides=None):
+            folder = Path(client.work_dir) / client.source
+            return [videodl.VideoInfo(source=client.source, title='Lesson', identifier='lesson',
+                                      download_url=url, audio_download_url=url.replace('video.mp4', 'audio.m4a'),
+                                      save_path=str(folder / 'Lesson.mp4'), audio_save_path=str(folder / 'Lesson.m4a'))]
+        args = ['-i', json.dumps([self.url]), '-c', '{"WebMediaGrabber":{"disable_print":true}}']
+        with patch.object(videodl.WebMediaGrabber, 'parsefromurl', split_tracks):
+            failed = self.runner.invoke(videodl.VideoClientCMD, args)
+            self.assertEqual(failed.exit_code, 1, failed.output)
+            self.assertFalse(list(Path('videodl_outputs/batch').glob('*.mp4')))
+            resumed = self.runner.invoke(videodl.VideoClientCMD, args)
+            self.assertEqual(resumed.exit_code, 0, resumed.output)
+            self.assertEqual(self.server.requests, [
+                ('/video.mp4', None), ('/audio.m4a', None), ('/audio.m4a', 'bytes=65536-'),
+                ('/audio.m4a', 'bytes=131072-'), ('/audio.m4a', 'bytes=196608-'),
+            ])
+            self.assertTrue(videodl.valid_media(Path('videodl_outputs/batch/Lesson.mp4'), audio=True))
+            self.assertFalse(list(Path('videodl_outputs/batch').rglob('*.part')))
+            self.server.requests.clear()
+            skipped = self.runner.invoke(videodl.VideoClientCMD, args)
+            self.assertIn('1 skipped', skipped.output)
+            self.assertFalse(self.server.requests)
+
+    def test_skip_by_url_and_recheck_truncated_output(self):
+        urls = [self.url, self.url + '?episode=2']
+        args = ['-i', json.dumps(urls)]
+        result = self.runner.invoke(videodl.VideoClientCMD, args)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.server.requests.clear()
+        result = self.runner.invoke(videodl.VideoClientCMD, ['-i', json.dumps(urls[::-1])])
+        self.assertIn('2 skipped', result.output)
+        self.assertFalse(self.server.requests)
+        file = next(Path('videodl_outputs/batch').glob('*.mp4'))
+        file.write_bytes(b'broken')
+        result = self.runner.invoke(videodl.VideoClientCMD, args)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(len(self.server.requests), 1)

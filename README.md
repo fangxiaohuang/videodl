@@ -310,6 +310,43 @@ The demonstration is as follows,
 </div>
 <br />
 
+(1a) Download a YouTube playlist
+
+Pass the playlist page or a watch URL with a `list` parameter. Quote the URL so the shell keeps the `&` in the argument.
+
+```bash
+videodl -i "https://www.youtube.com/watch?v=hGZ9GwrNWmU&list=PLrqHrGoMJdTS7XYgdLUf05DWGyg_NCWjp"
+```
+
+The command reads the playlist from the beginning and saves numbered videos in `videodl_outputs/<list name>/`. For example, `T Pronunciations (True T, Flap T, Stop T, etc.)` becomes `T-Pronunciations`. Use `--list-name` to choose a different name. To download just the selected video, pass its watch URL with only the `v` parameter.
+
+(1b) Download a named list of videos
+
+Save one URL per line in a UTF-8 file such as `travel.txt`. Blank lines and lines starting with `#` are ignored. A `travel.json` file containing a JSON array of URL strings works too.
+
+```bash
+videodl -i travel.txt
+```
+
+Both files use the folder `videodl_outputs/travel/` in the current directory. Videos from all sources go directly into that folder. Use `--list-name` to override the name. For a batch with a custom `work_dir` in `-c`, use one shared directory for all sources.
+
+You can also pass an inline JSON array or repeat `-i`. These forms default to `videodl_outputs/batch/` unless you specify a name.
+
+```bash
+videodl -i '["https://example.com/a.mp4", "https://example.com/b.mp4"]' --list-name travel
+videodl -i "https://example.com/a.mp4" -i "https://example.com/b.mp4" --list-name travel
+```
+
+List folders omit parenthetical text, use hyphens between words and contain at most 30 letters, digits and hyphens. An empty result defaults to `batch`. For example, `Travel notes.txt` creates `videodl_outputs/Travel-notes/`.
+
+Batch video filenames follow the same rules. The 30-character limit includes the playlist number and any collision suffix, excluding the file extension. For example, `01-First-lesson.mp4` becomes `01-First-lesson-1.mp4` if the first name is taken. An empty video title defaults to `video`.
+
+Run the same command again to resume a batch. The list folder's hidden `.videodl/` directory records completed URLs and unfinished tracks. The downloader skips completed files whose size and modification time still match. It also checks existing numbered YouTube videos against their titles, durations and audio/video streams when importing a list downloaded before this feature.
+
+HTTP downloads retry up to twice after a transfer failure. When the server accepts byte ranges, a partial track resumes at the last saved byte. If it returns the full file, the downloader restarts that track from zero. For separate video and audio streams, a completed video track is reused while the audio resumes. Keep `.videodl/` between runs to preserve progress.
+
+The batch reports downloaded, skipped and failed URLs. It continues with the next URL after a failure and exits with status 1 if any URL failed.
+
 (2) Start interactive mode
 
 If `-i` is not provided, videodl starts in terminal mode:
@@ -373,9 +410,11 @@ Usage: videodl [OPTIONS]
 Options:
   --version                       Show the version and exit.
   -i, --index-url, --index_url TEXT
-                                  URL of the video to download. If not
-                                  specified, videodl will start in terminal
-                                  mode.
+                                  Video or YouTube playlist URL, URL list file
+                                  or JSON array. Repeat -i for multiple URLs.
+                                  Omit for interactive mode.
+  --list-name TEXT                Batch folder name. Defaults to the playlist
+                                  title, list file stem or "batch".
   -a, --allowed-video-sources, --allowed_video_sources TEXT
                                   Platforms to search. Separate multiple
                                   platforms with "," (e.g.,
@@ -498,6 +537,17 @@ from videodl import videodl
 video_client = videodl.VideoClient()
 video_infos = video_client.parsefromurl("https://www.acfun.cn/v/ac36491489")
 video_client.download(video_infos)
+```
+
+To download a list into a single folder, use `download_batch`. It returns the URLs that failed in input order.
+
+```python
+from videodl import videodl
+
+failed = videodl.download_batch(
+    ["https://example.com/a.mp4", "https://example.com/b.mp4"],
+    list_name="travel",
+)
 ```
 
 (3) Start interactive mode from Python

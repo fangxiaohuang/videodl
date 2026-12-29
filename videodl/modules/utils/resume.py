@@ -1,0 +1,169 @@
+"""Persistent batch downloads and HTTP range requests."""
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+from requests.structures import CaseInsensitiveDict
+
+
+def _read(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def _write(path: Path, data: dict) -> None:
+    temp = path.with_suffix('.tmp')
+    temp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+    temp.replace(path)
+
+
+class BatchEntry:
+    """Associate completed files and unfinished tracks with the original URL."""
+    def __init__(self, folder: Path, url: str):
+        self.folder = folder
+        key = hashlib.sha256(url.encode()).hexdigest()
+        self.state = folder / '.videodl' / f'{key}.json'
+        self.partial = self.state.with_suffix('')
+        self.data = _read(self.state)
+        self.files = self.data.get('files', {})
+        if not isinstance(self.files, dict):
+            self.files = {}
+        self.data['files'] = self.files
+
+    def has_file(self, key: str) -> bool:
+        record = self.files.get(key)
+        if not isinstance(record, dict):
+            return False
+        name = record.get('name')
+        if not isinstance(name, str) or Path(name).name != name:
+            return False
+        path = self.folder / name
+        if path.is_symlink() or not path.is_file():
+            return False
+        stat = path.stat()
+        return stat.st_size > 0 and stat.st_size == record.get('size') and stat.st_mtime_ns == record.get('mtime')
+
+    @property
+    def complete(self) -> bool:
+        return bool(self.data.get('complete') and self.files and all(self.has_file(key) for key in self.files))
+
+    def record(self, key: str, path: Path) -> None:
+        stat = path.stat()
+        self.files[key] = {'name': path.name, 'size': stat.st_size, 'mtime': stat.st_mtime_ns}
+        self.data['complete'] = False
+        _write(self.state, self.data)
+
+    def finish(self, keys: list[str]) -> None:
+        self.data['files'] = {key: self.files[key] for key in keys}
+        self.data['complete'] = True
+        _write(self.state, self.data)
+        if self.partial.exists():
+            shutil.rmtree(self.partial)
+
+
+def valid_media(path: Path, *, audio: bool = False, duration: int | None = None) -> bool:
+    """Check both the container and the readable packets of an existing video."""
+    if not path.is_file() or path.is_symlink() or not path.stat().st_size or not shutil.which('ffprobe'):
+        return False
+    probe = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type,duration:format=duration',
+                            '-of', 'json', str(path)], capture_output=True, text=True)
+    if probe.returncode or probe.stderr:
+        return False
+    data = json.loads(probe.stdout)
+    tracks = {stream['codec_type']: stream for stream in data.get('streams', [])}
+    if 'video' not in tracks or (audio and 'audio' not in tracks):
+        return False
+    if duration:
+        for track in ('video', 'audio'):
+            if track not in tracks:
+                continue
+            length = tracks.get(track, {}).get('duration', data.get('format', {}).get('duration'))
+            if not length or length == 'N/A' or abs(float(length) - duration) > 3:
+                return False
+    if not shutil.which('ffmpeg'):
+        return True
+    result = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-i', str(path),
+                             '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-f', 'null', '-'],
+                            capture_output=True)
+    return not result.returncode and not result.stderr
+
+
+def _range_size(response, offset: int, state: dict) -> int | None:
+    length = int(response.headers.get('Content-Length') or 0)
+    if response.status_code == 200:
+        return length or None
+    match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range', ''))
+    if response.status_code != 206 or not match:
+        raise OSError('Invalid HTTP range response.')
+    start, end, total = map(int, match.groups())
+    if start != offset or end < start or end >= total or (length and length != end - start + 1):
+        raise OSError('Unexpected HTTP range.')
+    if offset and state.get('total') and state['total'] != total:
+        raise OSError('Remote file size changed.')
+    return total
+
+
+def download_track(session, url: str, destination: Path, resume_dir: Path, track: str,
+                   options: dict, progress, chunk_size: int) -> None:
+    """Keep raw tracks separate from the temporary files used for muxing."""
+    resume_dir.mkdir(parents=True, exist_ok=True)
+    part = resume_dir / f'{track}.part'
+    metadata = part.with_suffix('.json')
+    state = _read(metadata)
+    offset = part.stat().st_size if part.exists() else 0
+    if offset and state.get('complete') and offset == state.get('total'):
+        destination.hardlink_to(part)
+        return
+    if not state or (state.get('total') and offset > state['total']):
+        offset = 0
+    options = dict(options)
+    headers = CaseInsensitiveDict(options.pop('headers', {}))
+    headers.pop('Range', None)
+    headers.pop('If-Range', None)
+    headers['Accept-Encoding'] = 'identity'
+    if offset:
+        headers['Range'] = f'bytes={offset}-'
+        if state.get('validator'):
+            headers['If-Range'] = state['validator']
+    options.setdefault('timeout', (15, 90))
+    options['stream'] = True
+    with session.get(url, headers=dict(headers), **options) as response:
+        if response.status_code == 416 and offset:
+            metadata.unlink(missing_ok=True)
+        response.raise_for_status()
+        if response.headers.get('Content-Type', '').lower().startswith(('text/html', 'application/json')):
+            raise OSError('The media URL returned a page instead of a file.')
+        if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+            raise OSError('Cannot resume an encoded media response.')
+        validator = response.headers.get('ETag', '')
+        if not validator or validator.startswith('W/'):
+            validator = response.headers.get('Last-Modified')
+        try:
+            total = _range_size(response, offset, state)
+            if (offset and response.status_code == 206 and state.get('validator')
+                    and validator and validator != state['validator']):
+                raise OSError('Remote file changed.')
+        except OSError:
+            metadata.unlink(missing_ok=True)
+            raise
+        if response.status_code == 200:
+            # The server ignored Range or changed the resource. Restart this track only.
+            offset = 0
+        task = progress.add_task(track, total=total, completed=offset, kind='download')
+        with part.open('ab' if offset else 'wb') as output:
+            _write(metadata, {'total': total, 'validator': validator, 'complete': False})
+            for chunk in response.iter_content(chunk_size=min(chunk_size, 64 * 1024)):
+                if chunk:
+                    output.write(chunk)
+                    progress.update(task, advance=len(chunk))
+    size = part.stat().st_size
+    if not size or (total is not None and size != total):
+        raise OSError(f'Incomplete {track}: {size}/{total} bytes.')
+    _write(metadata, {'total': size, 'complete': True})
+    destination.hardlink_to(part)

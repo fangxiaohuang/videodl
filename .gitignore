@@ -104,3 +104,6 @@ venv.bak/
 # mypy
 .mypy_cache/
 
+# Downloaded media and batch resume state
+videodl_outputs/
+.videodl/
