@@ -320,6 +320,24 @@ videodl -i "https://www.youtube.com/watch?v=hGZ9GwrNWmU&list=PLrqHrGoMJdTS7XYgdL
 
 The command reads the playlist from the beginning and saves numbered videos in `videodl_outputs/<list name>/`. For example, `T Pronunciations (True T, Flap T, Stop T, etc.)` becomes `T-Pronunciations`. Use `--list-name` to choose a different name. To download just the selected video, pass its watch URL with only the `v` parameter.
 
+For YouTube, install FFmpeg and ffprobe. New downloads produce one MP4 per video in the selected folder. videodl checks for 8-bit H.264 at up to 720p and 30 fps with AAC audio, converts incompatible tracks and verifies playback by decoding the result. It publishes a video only after the checks pass. Use `--no-convert` to opt out.
+
+Use `-o` or set `VIDEODL_OUTPUT_DIR` to put downloads and temporary media on an external drive. This also works on exFAT.
+
+```bash
+videodl -i "https://www.youtube.com/watch?v=2BmkUa4Mv60" -o "/Volumes/MyDrive/Courses"
+```
+
+videodl also requests one English subtitle file for each YouTube video. It prefers manually supplied captions and falls back to YouTube's automatic English captions. Keep `01-Lesson.mp4` and `01-Lesson.srt` together when copying to a USB drive. Use `--no-subs` to skip captions.
+
+To add subtitles to an existing video, pass its original YouTube URL and the local video path. For a playlist, pass the original playlist URL and the existing list folder. See [English subtitles and playback compatibility](docs/PlaylistDownloads.md#english-subtitles-and-playback-compatibility).
+
+```bash
+videodl -i "https://www.youtube.com/watch?v=2BmkUa4Mv60" --subs-only "/path/to/Lesson.mp4"
+```
+
+If YouTube requires sign-in or offers no English captions, the video stays playable and videodl reports the missing SRT. The CLI does not use your browser login. You can [import an English transcript](docs/PlaylistDownloads.md#when-youtube-requests-sign-in) with `--youtube-transcript FILE` and `--subs-only VIDEO`, or supply `--transcript-dir DIRECTORY` to match multiple saved exports by video ID.
+
 (1b) Download a named list of videos
 
 Save one URL per line in a UTF-8 file such as `travel.txt`. Blank lines and lines starting with `#` are ignored. A `travel.json` file containing a JSON array of URL strings works too.
@@ -343,11 +361,11 @@ Batch video filenames follow the same rules. The 30-character limit includes the
 
 Run the same command again to resume a batch. The list folder's hidden `.videodl/` directory records completed URLs and unfinished tracks. The downloader skips completed files whose size and modification time still match. It also checks existing numbered YouTube videos against their titles, durations and audio/video streams when importing a list downloaded before this feature.
 
-For a missing URL, videodl checks the other list folders under the same output directory. If it finds a completed record for the same URL with matching files, it creates hard links with the new list's filenames and records them locally. This avoids transferring the media again. Keep the original `.videodl/` records for reuse. Editing a linked video in place changes it in every list.
+For a missing URL, videodl checks the other list folders under the same output directory. It reuses matching downloads via hard links when supported or local copies on exFAT. Any required conversion is staged separately to preserve the source list. Keep the original `.videodl/` records for reuse. Editing a hard-linked video in place changes it in every list.
 
 HTTP downloads retry up to twice after a transfer failure. When the server accepts byte ranges, a partial track resumes at the last saved byte. If it returns the full file, the downloader restarts that track from zero. For separate video and audio streams, a completed video track is reused while the audio resumes. Keep `.videodl/` between runs to preserve progress.
 
-The batch reports downloaded, reused, skipped and failed URLs. A reused URL was linked from another list. A skipped URL was already complete in this list. The batch continues with the next URL after a failure and exits with status 1 if any URL failed.
+The batch reports downloaded, reused, skipped and failed URLs. A reused URL came from another list. A skipped URL was already complete in this list. The batch continues with the next URL after a failure and exits with status 1 if any media download or conversion failed.
 
 See [YouTube playlist recovery](docs/PlaylistDownloads.md) for a reuse example and instructions for importing a verified download from `yt-dlp`.
 
@@ -419,6 +437,17 @@ Options:
                                   Omit for interactive mode.
   --list-name TEXT                Batch folder name. Defaults to the playlist
                                   title, list file stem or "batch".
+  -o, --output-dir DIRECTORY      Save media and work files under this
+                                  directory.
+  --subs-only PATH                Only add English SRTs to an existing video
+                                  or a batch folder. Requires -i.
+  --youtube-transcript FILE       Import an English YouTube transcript export
+                                  offline with --subs-only VIDEO.
+  --transcript-dir DIRECTORY      Use matching exported English YouTube
+                                  transcripts before network requests.
+  --no-subs                       Skip automatic English YouTube subtitles.
+  --no-convert                    Skip YouTube projector compatibility checks
+                                  and conversion.
   -a, --allowed-video-sources, --allowed_video_sources TEXT
                                   Platforms to search. Separate multiple
                                   platforms with "," (e.g.,

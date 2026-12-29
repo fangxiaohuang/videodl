@@ -21,9 +21,16 @@ COLORS = {'red': '\033[31m', 'green': '\033[32m', 'yellow': '\033[33m', 'blue': 
 '''LoggerHandle'''
 class LoggerHandle():
     appname, appauthor = 'videodl', 'zcjin'
-    os.makedirs((log_dir := user_log_dir(appname=appname, appauthor=appauthor)), exist_ok=True)
-    log_file_path = os.path.join(log_dir, "videodl.log")
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", handlers=[logging.FileHandler(log_file_path, encoding="utf-8"), logging.StreamHandler()])
+    log_dir = os.environ.get('VIDEODL_LOG_DIR', user_log_dir(appname=appname, appauthor=appauthor))
+    handlers = [logging.StreamHandler()]
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        log_file_path = os.path.join(log_dir, "videodl.log")
+        handlers.append(logging.FileHandler(log_file_path, encoding="utf-8"))
+    except OSError:
+        # A read-only home directory should not prevent using a writable output volume.
+        log_file_path = os.devnull
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", handlers=handlers)
     '''log'''
     @staticmethod
     def log(level, message): logging.getLogger(LoggerHandle.appname).log(level, str(message))

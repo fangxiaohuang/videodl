@@ -1,12 +1,36 @@
 """Persistent batch downloads and HTTP range requests."""
+import errno
 import hashlib
 import json
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from requests.structures import CaseInsensitiveDict
+
+
+def link_or_copy(source: Path, destination: Path) -> None:
+    """Keep normal hard links on supported volumes and copy safely on exFAT."""
+    try:
+        destination.hardlink_to(source)
+        return
+    except OSError as error:
+        if error.errno not in {errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.ENOSYS, errno.EINVAL}:
+            raise
+    with TemporaryDirectory(dir=destination.parent, prefix='.videodl-copy-') as folder:
+        staged = Path(folder) / 'copy'
+        shutil.copyfile(source, staged)
+        if staged.stat().st_size != source.stat().st_size:
+            raise OSError(f'Incomplete copy of {source.name}')
+        destination.touch(exist_ok=False)
+        try:
+            staged.replace(destination)
+        except OSError:
+            destination.unlink(missing_ok=True)
+            raise
 
 
 def _read(path: Path) -> dict:
@@ -21,6 +45,12 @@ def _write(path: Path, data: dict) -> None:
     temp = path.with_suffix('.tmp')
     temp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
     temp.replace(path)
+
+
+def _ignore_disappeared_file(func, path, error):
+    # On macOS removing a file from exFAT may implicitly remove its ._ companion.
+    if not isinstance(error, FileNotFoundError):
+        raise error
 
 
 class BatchEntry:
@@ -39,7 +69,7 @@ class BatchEntry:
             self.files = {}
         self.data['files'] = self.files
 
-    def has_file(self, key: str) -> bool:
+    def has_file(self, key: str, *, check_mtime: bool = True) -> bool:
         record = self.files.get(key)
         if not isinstance(record, dict):
             return False
@@ -50,7 +80,8 @@ class BatchEntry:
         if path.is_symlink() or not path.is_file():
             return False
         stat = path.stat()
-        return stat.st_size > 0 and stat.st_size == record.get('size') and stat.st_mtime_ns == record.get('mtime')
+        return (stat.st_size > 0 and stat.st_size == record.get('size')
+                and (not check_mtime or stat.st_mtime_ns == record.get('mtime')))
 
     @property
     def complete(self) -> bool:
@@ -72,9 +103,11 @@ class BatchEntry:
                 # A list may be removed or become inaccessible while scanning.
                 continue
 
-    def record(self, key: str, path: Path) -> None:
+    def record(self, key: str, path: Path, *, projector_ready: bool = False) -> None:
         stat = path.stat()
         self.files[key] = {'name': path.name, 'size': stat.st_size, 'mtime': stat.st_mtime_ns}
+        if projector_ready:
+            self.files[key]['projector_ready'] = True
         self.data['complete'] = False
         _write(self.state, self.data)
 
@@ -83,7 +116,10 @@ class BatchEntry:
         self.data['complete'] = True
         _write(self.state, self.data)
         if self.partial.exists():
-            shutil.rmtree(self.partial)
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(self.partial, onexc=_ignore_disappeared_file)
+            else:
+                shutil.rmtree(self.partial, onerror=lambda f, p, exc: _ignore_disappeared_file(f, p, exc[1]))
 
 
 def valid_media(path: Path, *, audio: bool = False, duration: int | None = None) -> bool:
@@ -137,7 +173,7 @@ def download_track(session, url: str, destination: Path, resume_dir: Path, track
     state = _read(metadata)
     offset = part.stat().st_size if part.exists() else 0
     if offset and state.get('complete') and offset == state.get('total'):
-        destination.hardlink_to(part)
+        link_or_copy(part, destination)
         return
     if not state or (state.get('total') and offset > state['total']):
         offset = 0
@@ -185,4 +221,4 @@ def download_track(session, url: str, destination: Path, resume_dir: Path, track
     if not size or (total is not None and size != total):
         raise OSError(f'Incomplete {track}: {size}/{total} bytes.')
     _write(metadata, {'total': size, 'complete': True})
-    destination.hardlink_to(part)
+    link_or_copy(part, destination)

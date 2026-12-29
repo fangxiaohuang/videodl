@@ -11,6 +11,7 @@ import re
 import requests
 from contextlib import suppress
 from .base import BaseVideoClient
+from ..utils.youtube_media import codec_rank
 from ..utils.youtubeutils import YouTube, extractinitialdata, parseforobject
 from urllib.parse import parse_qs, urlparse
 from ..utils import legalizestring, useparseheaderscookies, yieldtimerelatedtitle, safeextractfromdict, resp2json, floatornone, VideoInfo, searchdictbykey
@@ -107,9 +108,9 @@ class YouTubeVideoClient(BaseVideoClient):
             (resp := requests.post('https://app.ytdown.to/proxy.php', data={'url': url}, headers=headers, **request_overrides)).raise_for_status()
             video_info.update(dict(raw_data=(raw_data := resp2json(resp=resp))))
             video_medias = [item for item in raw_data['api']['mediaItems'] if isinstance(item, dict) and (str(item.get('type')).lower() in {'video'}) and str(item.get('mediaUrl')).startswith('http')]
-            video_medias = sorted(video_medias, key=lambda item: floatornone(str(item.get('mediaFileSize')).split(' ')[0]), reverse=True)
+            video_medias.sort(key=lambda item: (codec_rank(item), floatornone(str(item.get('mediaFileSize')).split(' ')[0]) or 0), reverse=True)
             audio_medias = [item for item in raw_data['api']['mediaItems'] if isinstance(item, dict) and (str(item.get('type')).lower() in {'audio'}) and str(item.get('mediaUrl')).startswith('http')]
-            audio_medias = sorted(audio_medias, key=lambda item: floatornone(str(item.get('mediaFileSize')).split(' ')[0]), reverse=True)
+            audio_medias.sort(key=lambda item: (codec_rank(item, audio=True), floatornone(str(item.get('mediaFileSize')).split(' ')[0]) or 0), reverse=True)
             for video_media in video_medias:
                 (resp := requests.post('https://app.ytdown.to/proxy.php', data={'url': video_media['mediaUrl']}, headers=headers, **request_overrides)).raise_for_status()
                 download_url, ext, download_url_can_be_visited = resp2json(resp=resp)['api']['fileUrl'], str(video_media['mediaExtension']).lower(), False; (stream_headers := headers.copy()).update({"Range": "bytes=0-0"})
@@ -141,9 +142,9 @@ class YouTubeVideoClient(BaseVideoClient):
             (resp := requests.post('https://downr.org/.netlify/functions/nyt', headers=headers, cookies=cookies, json={"url": url}, **request_overrides)).raise_for_status()
             video_info.update(dict(raw_data=(raw_data := resp2json(resp=resp))))
             video_medias: list[dict] = [item for item in raw_data['medias'] if item['type'] in ('video',)]
-            video_medias: list[dict] = sorted(video_medias, key=lambda item: (item.get('height') * item.get('width'), item.get('bitrate')), reverse=True)
+            video_medias.sort(key=lambda item: (codec_rank(item), (item.get('height') or 0) * (item.get('width') or 0), item.get('bitrate') or 0), reverse=True)
             audio_medias: list[dict] = [item for item in raw_data['medias'] if item['type'] in ('audio',)]
-            audio_medias: list[dict] = sorted(audio_medias, key=lambda item: (item.get('bitrate'), float(item.get('audioSampleRate') or 0)), reverse=True)
+            audio_medias.sort(key=lambda item: (codec_rank(item, audio=True), item.get('bitrate') or 0, float(item.get('audioSampleRate') or 0)), reverse=True)
             for video_media in video_medias:
                 download_url, ext, download_url_can_be_visited = video_media['url'], video_media['ext'], False; (stream_headers := headers.copy()).update({"Range": "bytes=0-0"})
                 with suppress(Exception): resp = None; (resp := requests.get(download_url, stream=True, headers=stream_headers, allow_redirects=True, verify=False, **request_overrides)).raise_for_status(); download_url_can_be_visited = True
@@ -175,7 +176,11 @@ class YouTubeVideoClient(BaseVideoClient):
         try:
             vid = parse_qs(urlparse(url).query, keep_blank_values=True)['v'][0]
             yt = YouTube(video_id=vid); video_info.update(dict(raw_data=(raw_data := yt.vid_info)))
-            download_url = yt.streams.gethighestresolution(); video_info.update(dict(download_url=download_url))
+            streams = yt.streams
+            preferred = streams.filter(progressive=True, subtype='mp4', custom_filter_functions=[
+                lambda s: (s.video_codec or '').startswith('avc') and (s.audio_codec or '').startswith('mp4a')
+            ]).orderby('resolution').last()
+            video_info.update(dict(download_url=preferred or streams.gethighestresolution()))
             video_title = legalizestring(yt.title, replace_null_string=null_backup_title).removesuffix('.')
             cover_url = safeextractfromdict(raw_data, ['videoDetails', 'thumbnail', 'thumbnails', -1, 'url'], None)
             video_info.update(dict(title=video_title, save_path=os.path.join(self.work_dir, self.source, f'{video_title}.mp4'), ext='mp4', identifier=vid, cover_url=cover_url))

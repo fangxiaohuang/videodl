@@ -1,4 +1,5 @@
 """Exercise batch retries against a local server that can interrupt a response."""
+import errno
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from click.testing import CliRunner
+from yt_dlp import YoutubeDL
 
 from videodl import videodl
 
@@ -112,6 +114,46 @@ class BatchResumeTests(unittest.TestCase):
         self.assertIn('2 failed', result.output)
         self.assertEqual(self.server.requests, [('/one', None)])
 
+    def test_youtube_download_prepares_one_mp4_and_retries_only_missing_srt(self):
+        url = 'https://www.youtube.com/watch?v=2BmkUa4Mv60'
+        captions = {'events': [{'tStartMs': 400, 'dDurationMs': 1500, 'segs': [{'utf8': 'Repeat /ə/'}]}]}
+        self.server.media = {**self.media, '/captions': json.dumps(captions).encode()}
+        base = self.url.rsplit('/', 1)[0]
+
+        def parse(client, url, request_overrides=None):
+            out = Path(client.work_dir) / client.source
+            return [videodl.VideoInfo(source=client.source, identifier='2BmkUa4Mv60', title='Lesson',
+                                      save_path=str(out / 'Lesson.mp4'), audio_save_path=str(out / 'Lesson.m4a'),
+                                      download_url=self.url, audio_download_url=base + '/audio.m4a')]
+
+        for name, extra in [('Single', []), ('Playlist', ['--list-name', 'Test'])]:
+            with self.subTest(name=name), patch.object(videodl.YouTubeVideoClient, 'parsefromurl', parse), \
+                    patch.object(YoutubeDL, 'extract_info') as extract:
+                extract.side_effect = [{}, {'subtitles': {'en': [{'ext': 'json3', 'url': base + '/captions'}]}}]
+                args = ['-i', url, '-o', name, '-c', '{"YouTubeVideoClient":{"disable_print":true}}', *extra]
+                self.server.requests.clear()
+                out = self.runner.invoke(videodl.VideoClientCMD, args)
+                self.assertEqual(out.exit_code, 0, out.output)
+                self.assertIn('English subtitles failed', out.output)
+                self.assertEqual(self.server.requests, [('/video.mp4', None), ('/audio.m4a', None)])
+                folder = Path(name) / ('Test' if extra else 'YouTubeVideoClient')
+                file = folder / 'Lesson.mp4'
+                meta = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams',
+                                                           '-of', 'json', str(file)]))
+                video, audio = meta['streams']
+                self.assertEqual((video['codec_name'], video['profile'], audio['codec_name']),
+                                 ('h264', 'Main', 'aac'))
+                self.assertTrue(videodl.BatchEntry(folder, url).complete)
+                self.server.requests.clear()
+                out = self.runner.invoke(videodl.VideoClientCMD, args)
+                self.assertEqual(out.exit_code, 0, out.output)
+                self.assertEqual(self.server.requests, [('/captions', None)])
+                self.assertIn('Repeat /ə/', file.with_suffix('.srt').read_text(encoding='utf-8-sig'))
+                self.assertEqual({f.name for f in folder.iterdir() if not f.name.startswith('.')},
+                                 {'Lesson.mp4', 'Lesson.srt'})
+                self.assertFalse(any(folder.rglob('*.part')))
+                self.assertFalse(Path('videodl_outputs').exists())
+
     def test_resume_audio_on_next_invocation(self):
         self.server.interrupt = '/audio.m4a'
         self.server.failures = 3
@@ -165,7 +207,15 @@ class BatchResumeTests(unittest.TestCase):
         self.assertEqual(second.exit_code, 0, second.output)
         self.assertIn('0 downloaded, 1 reused, 0 skipped, 0 failed', second.output)
         linked = next(Path('lessons/second').glob('*.mp4'))
-        self.assertTrue(linked.samefile(original))
+        try:
+            test_link = original.with_suffix('.probe')
+            test_link.hardlink_to(original)
+        except OSError as error:
+            self.assertIn(error.errno, {errno.ENOTSUP, errno.EPERM, errno.ENOSYS})
+            self.assertEqual(linked.read_bytes(), original.read_bytes())
+        else:
+            test_link.unlink()
+            self.assertTrue(linked.samefile(original))
         self.assertFalse(self.server.requests)
 
         original.unlink()
@@ -194,12 +244,23 @@ class BatchResumeTests(unittest.TestCase):
         occupied = target / '01-New-title.mp4'
         occupied.write_bytes(b'other file')
         with patch.object(videodl.YouTubeVideoClient, 'parse_playlist', playlist), \
+                patch('videodl.modules.utils.youtube_subtitles.fetch_english_srt',
+                      return_value=('manual', b'English captions')), \
                 patch.object(videodl.VideoClient, 'parsefromurl') as parse:
             result = self.runner.invoke(videodl.VideoClientCMD, ['-i', url + '&list=PL123'])
         self.assertEqual(result.exit_code, 0, result.output)
         parse.assert_not_called()
         self.assertEqual(occupied.read_bytes(), b'other file')
-        self.assertTrue((target / '01-New-title-1.mp4').samefile(original))
+        # This older checkpoint has ALAC audio. Upgrade only the new list's copy.
+        new = target / '01-New-title-1.mp4'
+        self.assertFalse(new.samefile(original))
+        for path, codec in [(original, 'alac'), (new, 'aac')]:
+            sound = subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'a:0',
+                                             '-show_entries', 'stream=codec_name', '-of', 'csv=p=0',
+                                             str(path)], text=True)
+            self.assertEqual(sound.strip(), codec)
+        self.assertEqual((target / '01-New-title-1.srt').read_bytes(), b'English captions')
+        self.assertFalse(occupied.with_suffix('.srt').exists())
         self.assertTrue(videodl.BatchEntry(target, url).complete)
 
     def test_ignore_incomplete_and_changed_sibling_files(self):
