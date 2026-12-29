@@ -153,3 +153,70 @@ class BatchResumeTests(unittest.TestCase):
         result = self.runner.invoke(videodl.VideoClientCMD, args)
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(len(self.server.requests), 1)
+
+    def test_reuse_across_lists_in_custom_output_root(self):
+        args = ['-i', json.dumps([self.url]), '-c', '{"WebMediaGrabber":{"work_dir":"lessons"}}']
+        first = self.runner.invoke(videodl.VideoClientCMD, [*args, '--list-name', 'first'])
+        self.assertEqual(first.exit_code, 0, first.output)
+        original = next(Path('lessons/first').glob('*.mp4'))
+        self.server.requests.clear()
+
+        second = self.runner.invoke(videodl.VideoClientCMD, [*args, '--list-name', 'second'])
+        self.assertEqual(second.exit_code, 0, second.output)
+        self.assertIn('0 downloaded, 1 reused, 0 skipped, 0 failed', second.output)
+        linked = next(Path('lessons/second').glob('*.mp4'))
+        self.assertTrue(linked.samefile(original))
+        self.assertFalse(self.server.requests)
+
+        original.unlink()
+        again = self.runner.invoke(videodl.VideoClientCMD, [*args, '--list-name', 'second'])
+        self.assertIn('1 skipped', again.output)
+        self.assertEqual(linked.read_bytes(), self.media['/video.mp4'])
+        self.assertFalse(self.server.requests)
+
+    def test_playlist_reuse_uses_new_position_and_preserves_name_collisions(self):
+        url = 'https://www.youtube.com/watch?v=LIZ78RwhSPc'
+        old = Path('videodl_outputs/old')
+        (old / '.videodl').mkdir(parents=True)
+        original = old / '04-Old-title.mp4'
+        subprocess.run(['ffmpeg', '-v', 'error', '-i', str(Path(self.temp.name) / 'video.mp4'),
+                        '-i', str(Path(self.temp.name) / 'audio.m4a'), '-c', 'copy', str(original)], check=True)
+        entry = videodl.BatchEntry(old, url)
+        entry.record('0', original)
+        entry.finish(['0'])
+
+        def playlist(client, playlist_id, request_overrides):
+            client.playlist_items[url] = ('New title (lesson)', 4)
+            return 'New list', [url]
+
+        target = Path('videodl_outputs/New-list')
+        target.mkdir()
+        occupied = target / '01-New-title.mp4'
+        occupied.write_bytes(b'other file')
+        with patch.object(videodl.YouTubeVideoClient, 'parse_playlist', playlist), \
+                patch.object(videodl.VideoClient, 'parsefromurl') as parse:
+            result = self.runner.invoke(videodl.VideoClientCMD, ['-i', url + '&list=PL123'])
+        self.assertEqual(result.exit_code, 0, result.output)
+        parse.assert_not_called()
+        self.assertEqual(occupied.read_bytes(), b'other file')
+        self.assertTrue((target / '01-New-title-1.mp4').samefile(original))
+        self.assertTrue(videodl.BatchEntry(target, url).complete)
+
+    def test_ignore_incomplete_and_changed_sibling_files(self):
+        for name in ['partial', 'changed']:
+            folder = Path('videodl_outputs') / name
+            (folder / '.videodl').mkdir(parents=True)
+            source = folder / 'video.mp4'
+            source.write_bytes(self.media['/video.mp4'])
+            entry = videodl.BatchEntry(folder, self.url)
+            entry.record('0', source)
+            if name == 'changed':
+                entry.finish(['0'])
+                source.write_bytes(b'truncated')
+
+        result = self.runner.invoke(videodl.VideoClientCMD, ['-i', json.dumps([self.url])])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn('1 downloaded, 0 reused', result.output)
+        self.assertEqual(self.server.requests, [('/video.mp4', None)])
+        downloaded = next(Path('videodl_outputs/batch').glob('*.mp4'))
+        self.assertEqual(downloaded.read_bytes(), self.media['/video.mp4'])

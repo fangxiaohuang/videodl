@@ -221,18 +221,18 @@ def _batch_video_name(source: Path, prefix: str = '', collision: int = 0) -> str
     return stem + extension
 
 
-def _publish_video(source: Path, folder: Path, prefix: str = '') -> Path:
+def _publish_video(source: Path, folder: Path, prefix: str = '', *, name: Path | None = None) -> Path:
     """Publish a finished file without overwriting a concurrent or earlier download."""
     if not source.is_file() or not source.stat().st_size:
         raise OSError(f'Missing or empty output: {source.name}')
     collision = 0
     while True:
-        destination = folder / _batch_video_name(source, prefix, collision)
+        destination = folder / _batch_video_name(name or source, prefix, collision)
         try:
             destination.hardlink_to(source)
             return destination
         except FileExistsError:
-            if destination.is_file() and destination.samefile(source):
+            if not destination.is_symlink() and destination.is_file() and destination.samefile(source):
                 return destination
             collision += 1
 
@@ -257,6 +257,35 @@ def _adopt_old_file(entry: BatchEntry, url: str, prefix: str, metadata: tuple[st
     entry.record('0', path)
     entry.finish(['0'])
     return True
+
+
+def _reuse_batch_url(entry: BatchEntry, prefix: str, metadata: tuple[str, int | None] | None) -> bool:
+    """Link all outputs of a completed URL, keeping the destination list's numbering."""
+    for previous in entry.completed_siblings():
+        keys = list(previous.files)
+        if '0' not in keys or not entry.files.keys() <= previous.files.keys():
+            continue
+        for key in keys:
+            if entry.has_file(key):
+                continue
+            source = previous.folder / previous.files[key]['name']
+            name = source
+            if metadata and len(keys) == 1 and metadata[0]:
+                name = Path(metadata[0].replace('/', '-') + source.suffix)
+            elif prefix:
+                name = Path(re.sub(r'^\d{2,}-', '', source.name))
+            try:
+                if metadata and shutil.which('ffprobe') and not valid_media(source, audio=True, duration=metadata[1]):
+                    break
+                destination = _publish_video(source, entry.folder, prefix, name=name)
+            except OSError:
+                # The source may have disappeared or be on a different filesystem.
+                break
+            entry.record(key, destination)
+        else:
+            entry.finish(keys)
+            return True
+    return False
 
 
 def _download_batch_item(client: VideoClient, entry: BatchEntry, info: VideoInfo, key: str,
@@ -319,13 +348,15 @@ def download_batch(urls: list[str], list_name: str = 'batch', *, numbered: bool 
     roots = {Path(cfg['work_dir']) for cfg in configs.values() if 'work_dir' in cfg}
     if len(roots) > 1:
         raise ValueError('A batch requires a shared work_dir for all sources.')
-    folder = next(iter(roots), Path('videodl_outputs')) / list_name
-    if folder.is_symlink() or (folder / '.videodl').is_symlink():
+    root = next(iter(roots), Path('videodl_outputs'))
+    folder = root / list_name
+    if folder.is_symlink() or (folder / '.videodl').is_symlink() or (root / '.videodl').is_symlink():
         raise ValueError('The list folder must not be a symbolic link.')
     folder.mkdir(parents=True, exist_ok=True)
     sources = [*VideoClientBuilder.REGISTERED_MODULES, *CommonVideoClientBuilder.REGISTERED_MODULES, WebMediaGrabber.source]
     failed = []
     skipped = 0
+    reused = 0
     rate_limited_sources = set()
     playlist_items = playlist_items or {}
     width = max(2, len(str(len(urls))))
@@ -344,15 +375,22 @@ def download_batch(urls: list[str], list_name: str = 'batch', *, numbered: bool 
                     skipped += 1
                     click.echo('Already downloaded. Skipping.')
                     continue
-                with TemporaryDirectory(dir=folder) as work_dir:
-                    staging = {name: {'max_retries': 1, **configs.get(name, {}), 'work_dir': work_dir} for name in sources}
-                    client = VideoClient(init_video_clients_cfg=staging, **client_options)
-                    client.rate_limited_sources = rate_limited_sources
-                    _download_batch_url(client, url, entry, prefix, metadata[1] if metadata else None)
+                # Concurrent lists must check for a completed copy after the first transfer finishes.
+                with FileLock(root / '.videodl' / entry.state.with_suffix('.lock').name):
+                    if _reuse_batch_url(entry, prefix, metadata):
+                        reused += 1
+                        click.echo('Reused from another list via hard link.')
+                        continue
+                    with TemporaryDirectory(dir=folder) as work_dir:
+                        staging = {name: {'max_retries': 1, **configs.get(name, {}), 'work_dir': work_dir} for name in sources}
+                        client = VideoClient(init_video_clients_cfg=staging, **client_options)
+                        client.rate_limited_sources = rate_limited_sources
+                        _download_batch_url(client, url, entry, prefix, metadata[1] if metadata else None)
         except Exception as error:
             failed.append(url)
             click.echo(f'[{index}/{len(urls)}] Failed: {error}', err=True)
-    click.echo(f'Batch {folder}: {len(urls) - len(failed) - skipped} downloaded, {skipped} skipped, {len(failed)} failed.')
+    downloaded = len(urls) - len(failed) - skipped - reused
+    click.echo(f'Batch {folder}: {downloaded} downloaded, {reused} reused, {skipped} skipped, {len(failed)} failed.')
     return failed
 
 

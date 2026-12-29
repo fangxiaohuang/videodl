@@ -27,10 +27,13 @@ class BatchEntry:
     """Associate completed files and unfinished tracks with the original URL."""
     def __init__(self, folder: Path, url: str):
         self.folder = folder
+        self.url = url
         key = hashlib.sha256(url.encode()).hexdigest()
         self.state = folder / '.videodl' / f'{key}.json'
         self.partial = self.state.with_suffix('')
         self.data = _read(self.state)
+        if not isinstance(self.data, dict):
+            self.data = {}
         self.files = self.data.get('files', {})
         if not isinstance(self.files, dict):
             self.files = {}
@@ -51,7 +54,23 @@ class BatchEntry:
 
     @property
     def complete(self) -> bool:
-        return bool(self.data.get('complete') and self.files and all(self.has_file(key) for key in self.files))
+        return bool(self.data.get('complete') is True and self.files and all(self.has_file(key) for key in self.files))
+
+    def completed_siblings(self):
+        """Find complete records for the original URL in other lists under the same output root."""
+        for folder in self.folder.parent.iterdir():
+            if folder == self.folder or folder.name.startswith('.') or folder.is_symlink() or not folder.is_dir():
+                continue
+            state = folder / '.videodl' / self.state.name
+            try:
+                if state.parent.is_symlink() or state.is_symlink() or not state.is_file():
+                    continue
+                previous = BatchEntry(folder, self.url)
+                if previous.complete:
+                    yield previous
+            except OSError:
+                # A list may be removed or become inaccessible while scanning.
+                continue
 
     def record(self, key: str, path: Path) -> None:
         stat = path.stat()

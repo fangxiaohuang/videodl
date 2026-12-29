@@ -343,11 +343,13 @@ Batch video filenames follow the same rules. The 30-character limit includes the
 
 Run the same command again to resume a batch. The list folder's hidden `.videodl/` directory records completed URLs and unfinished tracks. The downloader skips completed files whose size and modification time still match. It also checks existing numbered YouTube videos against their titles, durations and audio/video streams when importing a list downloaded before this feature.
 
+For a missing URL, videodl checks the other list folders under the same output directory. If it finds a completed record for the same URL with matching files, it creates hard links with the new list's filenames and records them locally. This avoids transferring the media again. Keep the original `.videodl/` records for reuse. Editing a linked video in place changes it in every list.
+
 HTTP downloads retry up to twice after a transfer failure. When the server accepts byte ranges, a partial track resumes at the last saved byte. If it returns the full file, the downloader restarts that track from zero. For separate video and audio streams, a completed video track is reused while the audio resumes. Keep `.videodl/` between runs to preserve progress.
 
-The batch reports downloaded, skipped and failed URLs. It continues with the next URL after a failure and exits with status 1 if any URL failed.
+The batch reports downloaded, reused, skipped and failed URLs. A reused URL was linked from another list. A skipped URL was already complete in this list. The batch continues with the next URL after a failure and exits with status 1 if any URL failed.
 
-See [YouTube playlist recovery](docs/PlaylistDownloads.md) for a manual example that reuses a video from another list or imports a verified download from `yt-dlp`.
+See [YouTube playlist recovery](docs/PlaylistDownloads.md) for a reuse example and instructions for importing a verified download from `yt-dlp`.
 
 (2) Start interactive mode
 

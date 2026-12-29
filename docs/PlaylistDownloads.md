@@ -11,15 +11,17 @@ Run the command again from the same directory to resume. Keep the list folder's 
 
 ## Check for duplicates before downloading
 
-The downloader checks completed entries within the current list folder. For a playlist that overlaps an earlier one, compare the individual watch URLs first. A playlist position can change, and the 30-character filename limit can give different videos similar names.
+When an entry is missing, videodl checks the other list folders under the same output directory for a completed record with the same watch URL. It checks the recorded file sizes and modification times. With `ffprobe` installed, it also checks the audio and video tracks and the available playlist duration. A missing or changed file cannot serve as a completed copy.
 
-Item 9 of `The EH and AA Vowels` matched item 4 of `The AH and AW Vowel Sounds`. Both records referred to `https://www.youtube.com/watch?v=LIZ78RwhSPc`. A hard link gave the video its new number without transferring the media again. The other eight items were downloaded individually with `yt-dlp`. All nine passed the duration and full decoding checks.
+The new list gets a hard link with its own position and title and a separate completion record. Both filenames point to the same data. Deleting one link leaves the other usable. Editing a file in place changes every linked copy. If videodl cannot link a matching file, it tries another folder or downloads the video.
+
+In the original manual run, item 9 of `The EH and AA Vowels` matched item 4 of `The AH and AW Vowel Sounds`. Both records referred to `https://www.youtube.com/watch?v=LIZ78RwhSPc`. A hard link gave the video its new number without transferring the media again. The other eight items were downloaded individually with `yt-dlp`. All nine passed the duration and full decoding checks. The batch command now handles the overlapping item automatically and reports it as `reused`. A second run reports it as `skipped`.
 
 ## Recover a missing entry
 
 The following manual procedure uses the current repository checkout, Python with `videodl`, and `ffmpeg` and `ffprobe` on your PATH. For the optional download, install `yt-dlp` with its default dependencies in the same Python environment and make Node.js available. When using a proxy, set `https_proxy` in the shell before running the example.
 
-Run this from the project root with the default `videodl_outputs/` directory. Set `NUMBER` to the one-based position in the list returned by `videodl`. To reuse an overlapping video, run the example for that position before starting the batch. To recover a failed item, run it after the batch stops. The example checks the target record, searches sibling folders for the same URL and uses `yt-dlp` for that one video if needed.
+Run this from the project root with the default `videodl_outputs/` directory after the batch stops. Set `NUMBER` to the one-based position of the failed item in the list returned by `videodl`. The example checks the target record and tries the same cross-list lookup as the batch before using `yt-dlp` for that one video.
 
 ```bash
 NUMBER=9
@@ -59,25 +61,20 @@ with FileLock(folder / ".videodl" / "batch.lock"):
     if any(folder.glob(prefix + "*")):
         raise SystemExit("Check the existing file at this position first")
 
-    source = None
-    for other in root.iterdir():
-        if other == folder or not other.is_dir() or other.is_symlink():
-            continue
-        previous = BatchEntry(other, url)
-        if previous.complete and "0" in previous.files:
-            source = other / previous.files["0"]["name"]
-            break
-    if source is None:
-        staging = root / ".videodl" / "external"
-        staging.mkdir(parents=True, exist_ok=True)
-        source = staging / (url.split("v=")[-1] + ".mp4")
-        if not source.exists():
-            subprocess.run([
-                sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
-                "--js-runtimes", "node", "--retries", "2", "--fragment-retries", "2",
-                "--no-overwrites", "-f", "bv[height<=1080]+ba[ext=m4a]/b[ext=mp4]",
-                "--merge-output-format", "mp4", "-o", "%(id)s.%(ext)s", url,
-            ], cwd=staging, check=True)
+    if videodl._reuse_batch_url(entry, prefix, (title, duration)):
+        print("Reused", folder / entry.files["0"]["name"])
+        sys.exit(0)
+
+    staging = root / ".videodl" / "external"
+    staging.mkdir(parents=True, exist_ok=True)
+    source = staging / (url.split("v=")[-1] + ".mp4")
+    if not source.exists():
+        subprocess.run([
+            sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
+            "--js-runtimes", "node", "--retries", "2", "--fragment-retries", "2",
+            "--no-overwrites", "-f", "bv[height<=1080]+ba[ext=m4a]/b[ext=mp4]",
+            "--merge-output-format", "mp4", "-o", "%(id)s.%(ext)s", url,
+        ], cwd=staging, check=True)
 
     if not valid_media(source, audio=True, duration=duration):
         raise SystemExit("Check the tracks and duration before retrying")
@@ -93,10 +90,10 @@ with FileLock(folder / ".videodl" / "batch.lock"):
 PY
 ```
 
-The script uses internal helpers from this checkout. A previously staged MP4 is checked before any new media request. It expects a filesystem that supports hard links. Both names point to the same data, so editing one file in place also changes the other. Keep the files intact if you want both completion records to remain valid.
+The script uses internal helpers from this checkout. It checks for a previously staged MP4 before any new media request and expects a filesystem that supports hard links.
 
 ## Verify the result
 
-For a spoken lesson, check for both audio and video. The duration check allows up to three seconds of difference from the playlist. The final FFmpeg command decodes both tracks to the end. This catches errors that can surface after a successful merge.
+For an external download, the example checks for both audio and video. The duration check allows up to three seconds of difference from the playlist. The final FFmpeg command decodes both tracks to the end. This catches errors that can surface after a successful merge.
 
-Only after these checks does the example register the destination in `.videodl/`. Completing an entry removes its unfinished tracks. If a staged MP4 fails validation, move that file out of `videodl_outputs/.videodl/external/` before retrying. After all entries are complete, rerun `videodl -i "$PLAYLIST"` in the same directory. The summary should show zero downloads, one skip per entry and zero failures.
+Only after these checks does the example register the external file in `.videodl/`. Completing an entry removes its unfinished tracks. If a staged MP4 fails validation, move that file out of `videodl_outputs/.videodl/external/` before retrying. After all entries are complete, rerun `videodl -i "$PLAYLIST"` in the same directory. The summary should show zero downloads, zero reuses, one skip per entry and zero failures.

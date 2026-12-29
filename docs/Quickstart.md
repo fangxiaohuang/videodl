@@ -32,7 +32,7 @@ Quote the full URL, including the `list` parameter, so the shell keeps the `&` i
 videodl -i "https://www.youtube.com/watch?v=xKxV8XfigaE&list=PLrqHrGoMJdTTjL6mvFo-v18U7FUgj8JGu"
 ```
 
-Run the same command again from the same directory to skip completed entries and resume unfinished transfers. See [Downloading and verifying YouTube playlists](PlaylistDownloads.md) for cross-list reuse and recovery of individual entries.
+Run the same command again from the same directory to skip completed entries and resume unfinished transfers. For a new list, videodl automatically hard-links completed videos with the same watch URL from other lists under the same output directory. See [Downloading and verifying YouTube playlists](PlaylistDownloads.md) for an example and recovery of individual entries.
 
 (2) Start interactive mode
 
