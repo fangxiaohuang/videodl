@@ -347,6 +347,8 @@ HTTP downloads retry up to twice after a transfer failure. When the server accep
 
 The batch reports downloaded, skipped and failed URLs. It continues with the next URL after a failure and exits with status 1 if any URL failed.
 
+See [YouTube playlist recovery](docs/PlaylistDownloads.md) for a manual example that reuses a video from another list or imports a verified download from `yt-dlp`.
+
 (2) Start interactive mode
 
 If `-i` is not provided, videodl starts in terminal mode:

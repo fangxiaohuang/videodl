@@ -24,6 +24,16 @@ The demonstration is as follows,
 </div>
 <br />
 
+(1a) Download a YouTube playlist
+
+Quote the full URL, including the `list` parameter, so the shell keeps the `&` in the argument.
+
+```bash
+videodl -i "https://www.youtube.com/watch?v=xKxV8XfigaE&list=PLrqHrGoMJdTTjL6mvFo-v18U7FUgj8JGu"
+```
+
+Run the same command again from the same directory to skip completed entries and resume unfinished transfers. See [Downloading and verifying YouTube playlists](PlaylistDownloads.md) for cross-list reuse and recovery of individual entries.
+
 (2) Start interactive mode
 
 If `-i` is not provided, videodl starts in terminal mode:
@@ -87,9 +97,11 @@ Usage: videodl [OPTIONS]
 Options:
   --version                       Show the version and exit.
   -i, --index-url, --index_url TEXT
-                                  URL of the video to download. If not
-                                  specified, videodl will start in terminal
-                                  mode.
+                                  Video or YouTube playlist URL, URL list file
+                                  or JSON array. Repeat -i for multiple URLs.
+                                  Omit for interactive mode.
+  --list-name TEXT                Batch folder name. Defaults to the playlist
+                                  title, list file stem or "batch".
   -a, --allowed-video-sources, --allowed_video_sources TEXT
                                   Platforms to search. Separate multiple
                                   platforms with "," (e.g.,

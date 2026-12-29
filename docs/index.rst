@@ -12,6 +12,7 @@ Welcome to Videodl's documentation!
 	Disclaimer.md
 	Install.md
 	Quickstart.md
+	PlaylistDownloads.md
 	API.md
 	Changelog.md
 	Recommend.md
